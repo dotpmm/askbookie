@@ -190,9 +190,9 @@ class RAGService:
         )
         self.prompt = ChatPromptTemplate.from_template(PROMPT_TEMPLATE)
 
-    def ask(self, query_text: str, subject: str):
+    def ask(self, query_text: str, subject: str, unit: int):
         clean_subject = subject.strip().lower().replace(" ", "_")
-        collection_name = f"askbookie_{clean_subject}"
+        collection_name = f"askbookie_{clean_subject}_unit-{unit}"
         
         max_retries = 3
         last_error = None
@@ -226,7 +226,7 @@ class RAGService:
         return {"answer": answer, "sources": sources}
 
 
-def process_pdf(file_path: str, original_filename: str, subject: str, status_callback=None) -> str:
+def process_pdf(file_path: str, original_filename: str, subject: str, status_callback=None, temp_cluster_id: str = None) -> str:
     qdrant_url = os.getenv("QDRANT_CLUSTER_URL")
     qdrant_key = os.getenv("QDRANT_API_KEY")
     
@@ -251,7 +251,7 @@ def process_pdf(file_path: str, original_filename: str, subject: str, status_cal
     if status_callback:
         status_callback("upserting_to_vector_db")
         
-    add_to_qdrant(processed_docs, qdrant_url, qdrant_key, subject)
+    add_to_qdrant(processed_docs, qdrant_url, qdrant_key, subject, temp_cluster_id)
     
     if status_callback:
         status_callback("completed")
@@ -295,9 +295,12 @@ def create_slide_chunks(raw_docs: List[Document], subject: str, original_filenam
     return final_docs
 
 
-def add_to_qdrant(chunks: List[Document], url: str, api_key: str, subject: str):
+def add_to_qdrant(chunks: List[Document], url: str, api_key: str, subject: str, temp_cluster_id: str = None):
     clean_subject = subject.strip().lower().replace(" ", "_")
-    collection_name = f"askbookie_{clean_subject}"
+    if temp_cluster_id:
+        collection_name = f"temp_{temp_cluster_id}_{clean_subject}"
+    else:
+        collection_name = f"askbookie_{clean_subject}"
     embedding = get_embedding_function()
     dim = len(embedding.embed_query("test"))
 

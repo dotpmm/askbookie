@@ -134,16 +134,16 @@ def get_metrics_summary() -> dict:
         metrics["per_user"][kid]["role"] = API_KEYS.get(kid, {}).get("role", "user")
     return metrics
 
-async def process_pdf_job(job_id: str, file_path: Path, original_filename: str, subject: str):
+async def process_pdf_job(job_id: str, file_path: Path, original_filename: str, temp_cluster: str):
     def status_callback(status: str):
         db.update_job_status(job_id, status)
         logger.info(f"Job {job_id}: {status}")
     try:
         db.update_job_status(job_id, "processing")
         logger.info(f"Job {job_id}: Starting RAG processing")
-        process_pdf(str(file_path), original_filename, subject, status_callback)
+        process_pdf(str(file_path), original_filename, temp_cluster, status_callback)
         db.update_job_status(job_id, "done")
-        logger.info(f"Job {job_id}: Complete")
+        logger.info(f"Job {job_id}: Complete (cluster: {temp_cluster})")
     except Exception as e:
         logger.exception(f"Job {job_id} failed")
         db.update_job_status(job_id, "failed", str(e)[:200])
@@ -173,8 +173,8 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down")
 
 app = FastAPI(
-    title="AskBookie RAG API",
-    version="1.2.0",
+    title="AskBookie RAG API v2",
+    version="2.0.0",
     lifespan=lifespan,
     docs_url="/docs",
     redoc_url="/redoc",
@@ -238,24 +238,37 @@ async def general_exception_handler(request: Request, exc: Exception):
 
 class AskRequest(BaseModel):
     query: str = Field(..., min_length=1, max_length=1000)
-    subject: str = Field(..., min_length=1, max_length=100)
+    subject: Optional[str] = Field(default=None, min_length=1, max_length=100)
+    unit: Optional[int] = Field(default=None, ge=1, le=4, description="Unit number (1-4)")
+    cluster: Optional[str] = Field(default=None, max_length=100, description="Temp cluster name for user uploads")
     context_limit: int = Field(default=5, ge=1, le=20)
 
-    @field_validator("query", "subject")
+    @field_validator("query", "subject", "cluster")
     @classmethod
     def sanitize(cls, v: str) -> str:
+        if v is None:
+            return v
         return v.strip()
 
 @app.post("/ask")
 async def ask(request: Request, body: AskRequest, key_id: str = Depends(rate_limited("/ask"))):
     start_time = time.time()
     success = False
-    subject = sanitize_subject(body.subject)
-    if not subject:
-        raise HTTPException(status_code=400, detail="Invalid subject")
+    
+    if body.cluster:
+        collection_name = body.cluster
+        subject = body.cluster
+    else:
+        if not body.subject or body.unit is None:
+            raise HTTPException(status_code=400, detail="Either 'cluster' or both 'subject' and 'unit' are required")
+        subject = sanitize_subject(body.subject)
+        if not subject:
+            raise HTTPException(status_code=400, detail="Invalid subject")
+        collection_name = f"askbookie_{subject}_unit-{body.unit}"
+    
     try:
         rag_service: RAGService = request.app.state.rag_service
-        result = rag_service.ask(body.query, subject)
+        result = rag_service.ask_collection(body.query, collection_name)
         success = True
         latency_ms = (time.time() - start_time) * 1000
         db.store_query_history(
@@ -267,7 +280,7 @@ async def ask(request: Request, body: AskRequest, key_id: str = Depends(rate_lim
             request_id=request.state.request_id,
             latency_ms=latency_ms
         )
-        return {"answer": result["answer"], "sources": result["sources"], "request_id": request.state.request_id}
+        return {"answer": result["answer"], "sources": result["sources"], "collection": collection_name, "request_id": request.state.request_id}
     except QuotaExhaustedError as e:
         logger.warning(f"LLM quota exhausted: {e}")
         raise HTTPException(status_code=429, detail="LLM quota exhausted. Try again later or switch model.", headers={"Retry-After": "3600"})
@@ -282,14 +295,10 @@ async def upload(
     request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
-    subject: str = Form(..., min_length=1, max_length=100),
     key_id: str = Depends(rate_limited("/upload"))
 ):
     start_time = time.time()
     success = False
-    subject = sanitize_subject(subject)
-    if not subject:
-        raise HTTPException(status_code=400, detail="Invalid subject")
     if db.count_active_uploads(key_id) >= MAX_CONCURRENT_UPLOADS:
         raise HTTPException(status_code=429, detail="Too many concurrent uploads")
     if not file.filename or not file.filename.lower().endswith(".pdf"):
@@ -297,6 +306,7 @@ async def upload(
     if file.content_type not in ALLOWED_MIME_TYPES:
         raise HTTPException(status_code=400, detail="Invalid file type")
     job_id = secrets.token_hex(12)
+    temp_cluster = f"temp_{job_id}"
     temp_path = UPLOAD_DIR / f"{job_id}.pdf"
     size = 0
     try:
@@ -313,11 +323,11 @@ async def upload(
                 f.write(chunk)
         if size == 0:
             raise HTTPException(status_code=400, detail="Empty file")
-        db.create_job(job_id, key_id, file.filename, subject, size)
-        background_tasks.add_task(process_pdf_job, job_id, temp_path, file.filename, subject)
-        logger.info(f"Upload queued: job={job_id}")
+        db.create_job(job_id, key_id, file.filename, temp_cluster, size)
+        background_tasks.add_task(process_pdf_job, job_id, temp_path, file.filename, temp_cluster)
+        logger.info(f"Upload queued: job={job_id}, temp_cluster={temp_cluster}")
         success = True
-        return {"job_id": job_id, "status": "queued", "filename": file.filename, "subject": subject, "size": size}
+        return {"job_id": job_id, "status": "queued", "filename": file.filename, "size": size, "temp_cluster": temp_cluster}
     except HTTPException:
         if temp_path.exists():
             temp_path.unlink()
