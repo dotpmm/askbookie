@@ -153,6 +153,7 @@ name = "askbookie-api"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "certifi" },
     { name = "fastapi" },
     { name = "g4f" },
     { name = "langchain-community" },
@@ -173,6 +174,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
+    { name = "certifi", specifier = ">=2025.11.12" },
     { name = "fastapi", specifier = ">=0.128.0" },
     { name = "g4f", specifier = ">=6.8.3" },
     { name = "langchain-community", specifier = ">=0.4.1" },

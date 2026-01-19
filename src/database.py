@@ -1,6 +1,8 @@
 import os
 import time
 import logging
+import ssl
+import certifi
 from datetime import datetime, timezone
 from typing import Optional, List
 
@@ -23,9 +25,10 @@ def get_database():
     try:
         _client = MongoClient(
             MONGODB_URI, 
-            serverSelectionTimeoutMS=5000,
+            serverSelectionTimeoutMS=10000,
             tls=True,
-            tlsAllowInvalidCertificates=True
+            tlsAllowInvalidCertificates=True,
+            tlsCAFile=certifi.where()
         )
         _client.admin.command('ping')
         _db = _client.askbookie

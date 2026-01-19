@@ -225,6 +225,37 @@ class RAGService:
         
         return {"answer": answer, "sources": sources}
 
+    def ask_collection(self, query_text: str, collection_name: str):
+        """Query a specific collection by name (for custom uploads/temp clusters)."""
+        max_retries = 3
+        last_error = None
+        
+        for attempt in range(max_retries):
+            try:
+                client = QdrantClient(url=self.qdrant_url, api_key=self.qdrant_key, timeout=120)
+                vectorstore = QdrantVectorStore(client=client, collection_name=collection_name, embedding=self.embeddings)
+                results = vectorstore.similarity_search_with_score(query_text, k=5)
+                break
+            except Exception as e:
+                last_error = e
+                if attempt < max_retries - 1:
+                    time.sleep(2 ** attempt)
+                    continue
+                raise last_error
+
+        top_results = results[:5]
+        context_text = "\n\n---\n\n".join([doc.page_content for doc, _ in top_results])
+        
+        full_prompt = PROMPT_TEMPLATE.format(context=context_text, question=query_text)
+        answer = call_llm(full_prompt)
+        
+        sources = [
+            f"{doc.metadata.get('source', 'Unknown')}: Slide {doc.metadata.get('slide_number', 'Unknown')}" 
+            for doc, _ in top_results
+        ]
+        
+        return {"answer": answer, "sources": sources}
+
 
 def process_pdf(file_path: str, original_filename: str, subject: str, status_callback=None, temp_cluster_id: str = None) -> str:
     qdrant_url = os.getenv("QDRANT_CLUSTER_URL")
