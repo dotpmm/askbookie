@@ -226,7 +226,6 @@ class RAGService:
         return {"answer": answer, "sources": sources}
 
     def ask_collection(self, query_text: str, collection_name: str):
-        """Query a specific collection by name (for custom uploads/temp clusters)."""
         max_retries = 3
         last_error = None
         
@@ -257,7 +256,7 @@ class RAGService:
         return {"answer": answer, "sources": sources}
 
 
-def process_pdf(file_path: str, original_filename: str, subject: str, status_callback=None, temp_cluster_id: str = None) -> str:
+def process_pdf(file_path: str, original_filename: str, collection_name: str, status_callback=None) -> str:
     qdrant_url = os.getenv("QDRANT_CLUSTER_URL")
     qdrant_key = os.getenv("QDRANT_API_KEY")
     
@@ -273,7 +272,7 @@ def process_pdf(file_path: str, original_filename: str, subject: str, status_cal
     if status_callback:
         status_callback("chunking")
     
-    processed_docs = create_slide_chunks(docs, subject, original_filename)
+    processed_docs = create_slide_chunks(docs, collection_name, original_filename)
     if not processed_docs:
         if status_callback:
             status_callback("failed_no_content")
@@ -282,7 +281,7 @@ def process_pdf(file_path: str, original_filename: str, subject: str, status_cal
     if status_callback:
         status_callback("upserting_to_vector_db")
         
-    add_to_qdrant(processed_docs, qdrant_url, qdrant_key, subject, temp_cluster_id)
+    add_to_qdrant(processed_docs, qdrant_url, qdrant_key, collection_name)
     
     if status_callback:
         status_callback("completed")
@@ -326,36 +325,20 @@ def create_slide_chunks(raw_docs: List[Document], subject: str, original_filenam
     return final_docs
 
 
-def add_to_qdrant(chunks: List[Document], url: str, api_key: str, subject: str, temp_cluster_id: str = None):
-    clean_subject = subject.strip().lower().replace(" ", "_")
-    if temp_cluster_id:
-        collection_name = f"temp_{temp_cluster_id}_{clean_subject}"
-    else:
-        collection_name = f"askbookie_{clean_subject}"
+def add_to_qdrant(chunks: List[Document], url: str, api_key: str, collection_name: str):
     embedding = get_embedding_function()
     dim = len(embedding.embed_query("test"))
-
-    max_retries = 3
-    last_error = None
     
-    for attempt in range(max_retries):
-        try:
-            client = QdrantClient(url=url, api_key=api_key, timeout=120)
-            
-            if not client.collection_exists(collection_name):
-                client.create_collection(
-                    collection_name,
-                    vectors_config=qdrant_models.VectorParams(size=dim, distance=qdrant_models.Distance.COSINE)
-                )
+    client = QdrantClient(url=url, api_key=api_key, timeout=120)
+    
+    if not client.collection_exists(collection_name):
+        logger.info(f"Creating collection: {collection_name}")
+        client.create_collection(
+            collection_name,
+            vectors_config=qdrant_models.VectorParams(size=dim, distance=qdrant_models.Distance.COSINE)
+        )
 
-            vectorstore = QdrantVectorStore(client=client, collection_name=collection_name, embedding=embedding)
-            ids = [doc.metadata["id"] for doc in chunks]
-            vectorstore.add_documents(chunks, ids=ids)
-            return
-            
-        except Exception as e:
-            last_error = e
-            if attempt < max_retries - 1:
-                time.sleep(2 ** (attempt + 1))
-                continue
-            raise last_error
+    vectorstore = QdrantVectorStore(client=client, collection_name=collection_name, embedding=embedding)
+    ids = [doc.metadata["id"] for doc in chunks]
+    vectorstore.add_documents(chunks, ids=ids)
+    logger.info(f"Upserted {len(chunks)} chunks to {collection_name}")

@@ -306,7 +306,7 @@ async def upload(
     if file.content_type not in ALLOWED_MIME_TYPES:
         raise HTTPException(status_code=400, detail="Invalid file type")
     job_id = secrets.token_hex(12)
-    temp_cluster = f"temp_{job_id}"
+    temp_cluster = f"askbookie_temp_{job_id}"
     temp_path = UPLOAD_DIR / f"{job_id}.pdf"
     size = 0
     try:
