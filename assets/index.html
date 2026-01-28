@@ -228,11 +228,6 @@
                 <div class="card-desc">asked</div>
             </div>
 
-            <div class="card">
-                <div class="card-label">Active Jobs</div>
-                <div class="card-value" id="active-jobs">--</div>
-                <div class="card-desc">processing</div>
-            </div>
 
             <div class="card">
                 <div class="card-label">Memory</div>
@@ -286,7 +281,6 @@
                     document.getElementById('uptime-desc').textContent = 'minutes';
                 }
 
-                document.getElementById('active-jobs').textContent = health.active_jobs || 0;
                 document.getElementById('total-calls').textContent = health.total_api_calls || 0;
                 document.getElementById('total-questions').textContent = health.total_questions || 0;
                 document.getElementById('memory').textContent = (health.memory_mb || 0).toFixed(0);
@@ -330,10 +324,7 @@
                             <div class="stat-value">${stats.questions_asked || 0}</div>
                             <div class="stat-label">questions</div>
                         </div>
-                        <div class="stat">
-                            <div class="stat-value">${stats.uploads_attempted || 0}</div>
-                            <div class="stat-label">uploads</div>
-                        </div>
+
                         <div class="stat">
                             <div class="stat-value" style="color: ${stats.success_rate < 100 ? '#ef4444' : '#22c55e'}">${stats.success_rate || 100}%</div>
                             <div class="stat-label">success</div>
@@ -343,9 +334,9 @@
                             <div class="stat-label">latency</div>
                         </div>
                     </div>
-                    ${(stats.ask_fails > 0 || stats.upload_fails > 0) ? `
+                    ${(stats.ask_fails > 0) ? `
                     <div style="margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid #27272a; font-size: 0.75rem; color: #ef4444;">
-                        Failures: ${stats.ask_fails} ask, ${stats.upload_fails} upload
+                        Failures: ${stats.ask_fails} ask
                     </div>
                     ` : ''}
                 `;
