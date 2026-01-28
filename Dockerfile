@@ -1,23 +1,18 @@
 FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim
 
-RUN useradd -m -u 1000 user
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_SYSTEM_PYTHON=1
 
 WORKDIR /app
 
-ENV PYTHONUNBUFFERED=1
-ENV UV_SYSTEM_PYTHON=1
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --system
 
-COPY pyproject.toml .
-RUN uv pip install --no-cache .
+COPY . .
 
-RUN mkdir -p /app/cache && chown -R user:user /app
-ENV HF_HOME=/app/cache
+RUN useradd -m pmm \
+ && chown -R pmm:pmm /app
+USER pmm
 
-USER user
-ENV PATH="/home/user/.local/bin:$PATH"
-
-COPY --chown=user . .
-
-ENV PYTHONPATH=/app/src
-
-CMD ["uv", "run", "uvicorn", "main:app", "--host", "0.0.0.0", "--port", "7860"]
+CMD ["uv", "run", "python", "src/main.py"]
