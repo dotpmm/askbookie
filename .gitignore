@@ -1,9 +1,7 @@
-# Environment variables
 .env
 .env.local
 .env.*.local
 
-# Python
 __pycache__/
 *.py[cod]
 *$py.class
@@ -28,7 +26,6 @@ share/python-wheels/
 *.egg
 MANIFEST
 
-# Virtual environments
 venv/
 env/
 ENV/
@@ -36,7 +33,6 @@ env.bak/
 venv.bak/
 .venv
 
-# IDE
 .vscode/
 .idea/
 *.swp
@@ -47,7 +43,6 @@ venv.bak/
 .pydevproject
 .settings/
 
-# Testing
 .tox/
 .coverage
 .coverage.*
@@ -59,22 +54,17 @@ coverage.xml
 .hypothesis/
 .pytest_cache/
 
-# Jupyter
 .ipynb_checkpoints
 *.ipynb
 
-# mypy
 .mypy_cache/
 .dmypy.json
 dmypy.json
 
-# Pyre type checker
 .pyre/
 
-# Docker
 .dockerignore
 
-# Misc
 *.log
 *.pot
 *.sqlite
