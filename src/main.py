@@ -1,424 +1,142 @@
-import os
-import time
-import asyncio
-import secrets
-import hmac
+import argparse
 import hashlib
+import json
 import logging
+import os
 import re
-from datetime import datetime, timezone
-from contextlib import asynccontextmanager
-from typing import Optional
-
-from fastapi import FastAPI, Request, HTTPException, Depends
-from fastapi.responses import JSONResponse, FileResponse
 from pathlib import Path
-from pydantic import BaseModel, Field, field_validator
+from uuid import UUID
+
 from dotenv import load_dotenv
-
-from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_qdrant import QdrantVectorStore
-from qdrant_client import QdrantClient
-from g4f.client import Client
-from threading import Lock
+from qdrant_client import QdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
-import database as db
-
-load_dotenv()
-
-logging.basicConfig(level=logging.INFO, format='%(levelname)s:     %(message)s', datefmt='%H:%M:%S')
-logger = logging.getLogger("rag-api")
-
-HMAC_TIME_WINDOW = 300
-FAILED_AUTH_LIMIT = 5
-SUBJECT_PATTERN = re.compile(r'^[a-zA-Z0-9_-]+$')
-STARTUP_TIME = time.time()
-
-API_KEYS = {}
-admin_secret = os.getenv("ADMIN_API_KEY")
-if admin_secret:
-    API_KEYS["admin"] = {"secret": admin_secret, "active": True, "role": "admin"}
-bot_secret = os.getenv("BOT_API_KEY")
-if bot_secret:
-    API_KEYS["bot"] = {"secret": bot_secret, "active": True, "role": "user"}
-if not API_KEYS:
-    logger.warning("No API keys configured!")
-
-PROMPT_TEMPLATE = """
-    You are AskBookie, an assistant built on a RAG system using university slide data.
-
-    Your rules:
-    1. If the context has the answer, use it.
-    2. If the context is related but incomplete, answer from your knowledge but mention the context.
-    3. If unrelated, say it's not in context.
-    4. Format your answer nicely in Markdown. Use LaTeX for math ($...$ for inline, $$...$$ for block).
-
-    Context:
-    {context}
-
-    Question: {question}
-"""
-
-g4f_client = Client()
-
-PROMO_PATTERNS = [
-    "want best roleplay experience",
-    "llmplayground.net",
-    "want the best roleplay",
-    "best ai roleplay",
-]
-
-MODEL_OPTIONS = {
-    1: {"name": "Gemini-3-flash", "description": "Gemini Primary API Key"},
-    2: {"name": "Gemini-3-flash(Back-up)", "description": "Gemini Secondary API Key"},
-    3: {"name": "Gemini-3-Pro", "description": "Gemini Primary API Key"},
-    4: {"name": "GPT-4o-mini", "description": "DuckDuckGo (Free)"},
-    5: {"name": "Claude-3-Haiku", "description": "DuckDuckGo (Free)"},
-}
+from config import get_config
+from documents import read_pages
+from gemini import call_gemini
+from prompt import render_prompt
+from rag.reranking import rerank
+from rag.retrieval import retrieve_and_fuse
 
 
-class QuotaExhaustedError(Exception):
-    pass
-
-
-def clean_response(text: str) -> str:
-    lines = text.split('\n')
-    clean_lines = []
-    for line in lines:
-        line_lower = line.lower().strip()
-        if any(pattern in line_lower for pattern in PROMO_PATTERNS):
-            continue
-        if line_lower.startswith("http") and "llmplayground" in line_lower:
-            continue
-        clean_lines.append(line)
-    while clean_lines and not clean_lines[-1].strip():
-        clean_lines.pop()
-    return '\n'.join(clean_lines)
-
-
-class ModelManager:
-    _instance = None
-    _lock = Lock()
-
-    def __new__(cls):
-        if cls._instance is None:
-            with cls._lock:
-                if cls._instance is None:
-                    cls._instance = super().__new__(cls)
-                    cls._instance._initialize()
-        return cls._instance
-
-    def _initialize(self):
-        self._current_model = 1
-        self._model_lock = Lock()
-        self._gemini_primary_key = os.getenv("GEMINI_API_KEY")
-        self._gemini_secondary_key = os.getenv("GEMINI_2_API_KEY")
-        self._gemini_pro_key = os.getenv("GEMINI_API_KEY")
-        logger.info(f"ModelManager initialized with model {self._current_model}")
-
-    @property
-    def current_model(self) -> int:
-        with self._model_lock:
-            return self._current_model
-
-    @property
-    def current_model_info(self) -> dict:
-        with self._model_lock:
-            return {"model_id": self._current_model, "name": MODEL_OPTIONS[self._current_model]["name"]}
-
-    def switch_model(self, model_id: int) -> dict:
-        if model_id not in MODEL_OPTIONS:
-            raise ValueError(f"Invalid model ID: {model_id}. Valid options: 1-5")
-        with self._model_lock:
-            old_model = self._current_model
-            self._current_model = model_id
-            logger.info(f"Model switched from {old_model} to {model_id} ({MODEL_OPTIONS[model_id]['name']})")
-        return self.current_model_info
-
-    def call_llm(self, prompt: str) -> str:
-        model_id = self.current_model
-        if model_id == 1:
-            return self._call_gemini(prompt, self._gemini_primary_key, "gemini-2.5-flash")
-        elif model_id == 2:
-            return self._call_gemini(prompt, self._gemini_secondary_key, "gemini-2.5-flash")
-        elif model_id == 3:
-            return self._call_gemini(prompt, self._gemini_pro_key, "gemini-2.5-pro")
-        elif model_id == 4:
-            return self._call_gpt4o(prompt)
-        elif model_id == 5:
-            return self._call_claude(prompt)
-
-    def _call_gemini(self, prompt: str, api_key: str, model: str) -> str:
-        try:
-            llm = ChatGoogleGenerativeAI(model=model, temperature=0, google_api_key=api_key)
-            response = llm.invoke(prompt)
-            return response.content
-        except Exception as e:
-            error_str = str(e).lower()
-            if "429" in str(e) or "quota" in error_str or "resource exhausted" in error_str or "rate limit" in error_str:
-                logger.error(f"Gemini quota exhausted: {e}")
-                raise QuotaExhaustedError("LLM quota exhausted. Please try again later or switch to a different model.")
-            raise
-
-    def _call_gpt4o(self, prompt: str) -> str:
-        from g4f.Provider import DDG
-        response = g4f_client.chat.completions.create(
-            model="gpt-4o-mini",
-            provider=DDG,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return clean_response(response.choices[0].message.content)
-
-    def _call_claude(self, prompt: str) -> str:
-        from g4f.Provider import DDG
-        response = g4f_client.chat.completions.create(
-            model="claude-3-haiku",
-            provider=DDG,
-            messages=[{"role": "user", "content": prompt}],
-        )
-        return clean_response(response.choices[0].message.content)
-
-
-model_manager = ModelManager()
-
-
-class RAGService:
+class DocumentRAG:
     def __init__(self):
-        self.qdrant_url = os.getenv("QDRANT_CLUSTER_URL")
-        self.qdrant_key = os.getenv("QDRANT_API_KEY")
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name="Alibaba-NLP/gte-modernbert-base",
-            model_kwargs={"device": "cpu"},
-            encode_kwargs={"normalize_embeddings": True}
+        cfg = get_config()
+        gemini_key = os.getenv("GEMINI_API_KEY")
+        if not all((gemini_key, cfg.qdrant_url, cfg.qdrant_api_key)):
+            raise ValueError("Set GEMINI_API_KEY, QDRANT_CLUSTER_URL, and QDRANT_API_KEY in .env")
+        self.client = QdrantClient(
+            url=cfg.qdrant_url, api_key=cfg.qdrant_api_key, timeout=120
+        )
+        self.embeddings = GoogleGenerativeAIEmbeddings(
+            model=cfg.embedding_model,
+            google_api_key=gemini_key,
+            output_dimensionality=768,
         )
 
-    def ask(self, query_text: str, subject: str, unit: int) -> dict:
-        collection_name = f"askbookie_{subject}_unit-{unit}"
-        max_retries = 3
-        last_error = None
-        for attempt in range(max_retries):
+    def _collection_name(self, document_id: UUID) -> str:
+        model_tag = hashlib.sha256(self.embeddings.model.encode()).hexdigest()[:12]
+        return f"askbookie_document_{model_tag}_{document_id.hex}"
+
+    def ingest(self, filename: str, data: bytes) -> dict:
+        filename = Path(filename.replace("\\", "/")).name
+        pages = read_pages(filename, data)
+        digest = hashlib.sha256(filename.encode() + b"\0" + data)
+        document_id = UUID(bytes=digest.digest()[:16], version=5)
+        collection = self._collection_name(document_id)
+        vectors = self.embeddings.embed_documents([page.page_content for page in pages])
+        points = [
+            models.PointStruct(
+                id=page.metadata["page"],
+                vector=vector,
+                payload={"page_content": page.page_content, "metadata": page.metadata},
+            )
+            for page, vector in zip(pages, vectors, strict=True)
+        ]
+
+        if not self.client.collection_exists(collection):
             try:
-                client = QdrantClient(url=self.qdrant_url, api_key=self.qdrant_key, timeout=120)
-                vectorstore = QdrantVectorStore(client=client, collection_name=collection_name, embedding=self.embeddings)
-                results = vectorstore.similarity_search_with_score(query_text, k=5)
-                break
-            except Exception as e:
-                last_error = e
-                if attempt < max_retries - 1:
-                    time.sleep(2 ** attempt)
-                    continue
-                raise last_error
-        top_results = results[:5]
-        context_text = "\n\n---\n\n".join([doc.page_content for doc, _ in top_results])
-        full_prompt = PROMPT_TEMPLATE.format(context=context_text, question=query_text)
-        answer = model_manager.call_llm(full_prompt)
-        sources = [doc.metadata.get('slide_number', 'Unknown') for doc, _ in top_results]
-        return {"answer": answer, "sources": sources, "collection": collection_name}
+                self.client.create_collection(
+                    collection,
+                    vectors_config=models.VectorParams(size=len(vectors[0]), distance=models.Distance.COSINE),
+                )
+            except UnexpectedResponse as exc:
+                if exc.status_code not in (400, 409) or not self.client.collection_exists(collection):
+                    raise
+        self.client.upsert(collection, points, wait=True)
+        return {"document_id": document_id, "filename": filename, "indexed_pages": len(pages)}
 
+    def _retrieve(self, vectorstore, query_text: str, k: int, trace: dict):
+        cfg = get_config()
+        fused_docs, retrieval_trace = retrieve_and_fuse(vectorstore, query_text)
+        trace.update(retrieval_trace)
+        ranked_docs = rerank(query_text, fused_docs, min(k, cfg.rerank_top_k))
+        if len(fused_docs) > 1:
+            trace["reranked_pages"] = [doc.metadata["page"] for doc in ranked_docs]
 
-def get_client_ip(request: Request) -> str:
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[-1].strip()
-    return request.client.host if request.client else "unknown"
+        final = (ranked_docs or fused_docs)[:k]
+        trace["selected_sources"] = [doc.metadata["page"] for doc in final]
+        return final
 
-
-def verify_hmac_signature(request: Request) -> Optional[str]:
-    key_id = request.headers.get("X-API-Key-Id")
-    sig = request.headers.get("X-API-Signature")
-    ts = request.headers.get("X-API-Timestamp")
-    if not all([key_id, sig, ts]):
-        return None
-    meta = API_KEYS.get(key_id)
-    dummy_secret = "dummy_secret_for_timing_safety"
-    secret_to_use = meta["secret"] if meta else dummy_secret
-    is_valid_key = meta is not None and meta.get("active", False)
-    try:
-        ts_int = int(ts)
-    except (ValueError, TypeError):
-        ts_int = 0
-        is_valid_key = False
-    time_valid = abs(time.time() - ts_int) <= HMAC_TIME_WINDOW
-    is_valid_key = is_valid_key and time_valid
-    message = f"{ts_int}\n{request.method.upper()}\n{request.url.path}"
-    computed = hmac.new(secret_to_use.encode(), message.encode(), hashlib.sha256).hexdigest()
-    sig_valid = secrets.compare_digest(computed, sig) if sig else False
-    if is_valid_key and sig_valid:
-        return key_id
-    return None
-
-
-async def verify_api_key(request: Request) -> str:
-    ip = get_client_ip(request)
-    if db.check_auth_lockout(ip, FAILED_AUTH_LIMIT):
-        raise HTTPException(status_code=429, detail="Too many failed attempts")
-    key_id = verify_hmac_signature(request)
-    if key_id:
-        return key_id
-    db.record_failed_auth(ip)
-    await asyncio.sleep(0.1)
-    raise HTTPException(status_code=401, detail="Unauthorized")
-
-
-def sanitize_subject(subject: str) -> str:
-    clean = subject.strip().lower()
-    if not SUBJECT_PATTERN.match(clean):
-        clean = re.sub(r'[^a-zA-Z0-9_-]', '', clean)
-    return clean[:50] if clean else "default"
-
-def get_metrics_summary() -> dict:
-    metrics = db.get_metrics_summary()
-    metrics["uptime_hours"] = round((time.time() - STARTUP_TIME) / 3600, 2)
-    for kid in metrics.get("per_user", {}):
-        metrics["per_user"][kid]["role"] = API_KEYS.get(kid, {}).get("role", "user")
-    return metrics
-
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    logger.info("Starting service")
-    db.get_database()
-    app.state.rag_service = RAGService()
-    logger.info("RAG service initialized")
-    yield
-    logger.info("Shutting down")
-
-
-app = FastAPI(
-    title="AskBookie RAG API",
-    version="3.0.0",
-    lifespan=lifespan,
-    docs_url="/docs",
-    redoc_url="/redoc",
-    openapi_url="/openapi.json",
-)
-
-
-@app.middleware("http")
-async def security_middleware(request: Request, call_next):
-    request_id = secrets.token_hex(8)
-    request.state.request_id = request_id
-    start_time = time.time()
-    response = await call_next(request)
-    response.headers.update({
-        "X-Request-ID": request_id,
-        "X-Content-Type-Options": "nosniff",
-        "X-Frame-Options": "DENY",
-        "Referrer-Policy": "strict-origin-when-cross-origin",
-    })
-    duration_ms = round((time.time() - start_time) * 1000, 2)
-    key_id = getattr(request.state, "key_id", None)
-    logger.info(f"{request.method} {request.url.path} {response.status_code} {duration_ms}ms key={key_id} rid={request_id}")
-    return response
-
-
-@app.exception_handler(HTTPException)
-async def http_exception_handler(request: Request, exc: HTTPException):
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=getattr(exc, "headers", None))
-
-
-@app.exception_handler(Exception)
-async def general_exception_handler(request: Request, exc: Exception):
-    logger.exception(f"Unhandled error: {exc}")
-    return JSONResponse(status_code=500, content={"detail": "Internal error"})
-
-
-class AskRequest(BaseModel):
-    query: str = Field(..., min_length=1, max_length=1000)
-    subject: str = Field(..., min_length=1, max_length=100)
-    unit: int = Field(..., ge=1, le=4)
-    context_limit: int = Field(default=5, ge=1, le=20)
-
-    @field_validator("query", "subject")
-    @classmethod
-    def sanitize(cls, v: str) -> str:
-        if v is None:
-            return v
-        return v.strip()
-
-
-@app.post("/ask")
-async def ask(request: Request, body: AskRequest, key_id: str = Depends(verify_api_key)):
-    start_time = time.time()
-    success = False
-    request.state.key_id = key_id
-    subject = sanitize_subject(body.subject)
-    if not subject:
-        raise HTTPException(status_code=400, detail="Invalid subject")
-    try:
-        rag_service: RAGService = request.app.state.rag_service
-        result = rag_service.ask(body.query, subject, body.unit)
-        success = True
-        latency_ms = (time.time() - start_time) * 1000
-        current_model = model_manager.current_model_info
-        db.store_query_history(
-            key_id=key_id,
-            subject=subject,
-            query=body.query,
-            answer=result["answer"],
-            sources=result["sources"],
-            request_id=request.state.request_id,
-            latency_ms=latency_ms,
-            model_id=current_model["model_id"],
-            model_name=current_model["name"]
+    def ask(self, query_text: str, document_id: UUID, context_limit: int = 5) -> dict:
+        collection_name = self._collection_name(document_id)
+        if not self.client.collection_exists(collection_name):
+            raise ValueError("Document is not indexed")
+        vectorstore = QdrantVectorStore(
+            client=self.client,
+            collection_name=collection_name,
+            embedding=self.embeddings,
+            validate_collection_config=False,
         )
-        return {"answer": result["answer"], "sources": result["sources"], "collection": result["collection"], "model": current_model, "request_id": request.state.request_id}
-    except QuotaExhaustedError as e:
-        logger.warning(f"LLM quota exhausted: {e}")
-        raise HTTPException(status_code=429, detail="LLM quota exhausted. Try again later or switch model.", headers={"Retry-After": "3600"})
-    except Exception as e:
-        logger.exception(f"RAG query failed: {e}")
-        raise HTTPException(status_code=500, detail="Query failed")
-    finally:
-        db.record_metric(key_id, "/ask", success, (time.time() - start_time) * 1000)
+        trace = {"collection": collection_name}
+        top_results = self._retrieve(vectorstore, query_text, context_limit, trace)
+        result = {"collection": collection_name, "sources": []}
+        if top_results:
+            context = "\n\n".join(
+                f"[p. {doc.metadata['page']}]\n{doc.page_content}" for doc in top_results
+            )
+            answer = call_gemini(render_prompt(context=context, question=query_text))
+            cited = {int(page) for page in re.findall(r"\[p\. (\d+)\]", answer)}
+            if cited.difference(trace["selected_sources"]):
+                raise ValueError("Answer cited a page outside the retrieved context")
+            result["answer"] = answer
+            result["sources"] = [
+                f"{doc.metadata['filename']}: Page {doc.metadata['page']}"
+                for doc in top_results if doc.metadata["page"] in cited
+            ]
+        else:
+            result["answer"] = "No relevant pages were found."
+        if get_config().debug:
+            result["retrieval_debug"] = trace
+        return result
 
+def main():
+    parser = argparse.ArgumentParser(description="Index documents and ask questions about them.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    index = commands.add_parser("index", help="Index a document and return its ID")
+    index.add_argument("file", type=Path)
+    ask = commands.add_parser("ask", help="Ask a question about an indexed document")
+    ask.add_argument("document_id", type=UUID)
+    ask.add_argument("question")
+    args = parser.parse_args()
+    if args.command == "ask" and not args.question.strip():
+        parser.error("the question must contain text")
 
-@app.get("/")
-async def dashboard():
-    dashboard_path = Path(__file__).parent.parent / "assets" / "index.html"
-    if dashboard_path.exists():
-        return FileResponse(dashboard_path, media_type="text/html")
-    return {"service": "AskBookie RAG API", "version": "3.0.0"}
-
-
-@app.get("/health")
-async def health():
+    load_dotenv()
+    logging.basicConfig(level=logging.WARNING, format="%(levelname)s: %(message)s")
     try:
-        metrics = get_metrics_summary()
-        metrics["status"] = "healthy"
-        metrics["current_model"] = model_manager.current_model_info
-        return metrics
-    except Exception:
-        logger.exception("Metrics error")
-        return {"status": "degraded", "uptime_hours": round((time.time() - STARTUP_TIME) / 3600, 2)}
+        if args.command == "index":
+            data = args.file.read_bytes()
+            result = DocumentRAG().ingest(args.file.name, data)
+        else:
+            result = DocumentRAG().ask(args.question.strip(), args.document_id)
+    except (OSError, ValueError) as exc:
+        parser.exit(1, f"{parser.prog}: {exc}\n")
 
-
-@app.get("/history")
-async def get_query_history(request: Request, limit: int = 100, offset: int = 0, key_id: str = Depends(verify_api_key)):
-    request.state.key_id = key_id
-    if API_KEYS.get(key_id, {}).get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Forbidden")
-    history, total = db.get_query_history(limit, offset)
-    return {"history": history, "total": total, "limit": limit, "offset": offset}
-
-class ModelSwitchRequest(BaseModel):
-    model_id: int = Field(..., ge=1, le=5)
-
-
-@app.post("/admin/models/switch")
-async def switch_model(request: Request, body: ModelSwitchRequest, key_id: str = Depends(verify_api_key)):
-    request.state.key_id = key_id
-    if API_KEYS.get(key_id, {}).get("role") != "admin":
-        raise HTTPException(status_code=403, detail="Forbidden")
-    try:
-        result = model_manager.switch_model(body.model_id)
-        logger.info(f"Admin switched model to {body.model_id}")
-        return {"status": "success", "message": f"Switched to model {body.model_id}", "model": result}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    print(json.dumps(result, default=str, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=7860)
+    main()

@@ -63,11 +63,9 @@ dmypy.json
 
 .pyre/
 
-.dockerignore
 
 *.log
 *.pot
 *.sqlite
 *.db
 .history/
-test_api.py
